@@ -6,73 +6,78 @@ import * as path from 'path';
 const execAsync = promisify(exec);
 
 export function activate(context: vscode.ExtensionContext) {
-    const provider = new BeforeAfterProvider();
-    context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider('beforeafter-version', provider));
-
     const stateManager = new StateManager();
 
     let showBefore = vscode.commands.registerCommand('beforeafter.showBefore', async () => {
         const editor = vscode.window.activeTextEditor;
-        if (!editor) return;
+        if (!editor || editor.document.uri.scheme !== 'file') return;
 
         const doc = editor.document;
-        if (doc.uri.scheme !== 'file') return;
-
-        const selection = editor.selection;
-        const visibleRanges = editor.visibleRanges;
-
         const repoRoot = await getRepoRoot(doc.uri);
         if (!repoRoot) {
             vscode.window.showErrorMessage('BeforeAfter: Not inside a Git repository.');
             return;
         }
 
-        const relativePath = path.relative(repoRoot, doc.uri.fsPath);
-        const virtualUri = vscode.Uri.parse(`beforeafter-version:${doc.uri.path}?path=${encodeURIComponent(relativePath)}&root=${encodeURIComponent(repoRoot)}&original=${encodeURIComponent(doc.uri.toString())}`);
+        const relativePath = path.relative(repoRoot, doc.uri.fsPath).replace(/\\/g, '/');
+        
+        try {
+            // 1. Get HEAD content
+            const { stdout: headContent } = await execAsync(`git show HEAD:"${relativePath}"`, { cwd: repoRoot });
 
-        stateManager.saveState(doc.uri.toString(), { selection, visibleRanges });
+            // 2. Save current state (Content + UI)
+            stateManager.saveState(doc.uri.toString(), {
+                content: doc.getText(),
+                selection: editor.selection,
+                visibleRanges: editor.visibleRanges
+            });
 
-        await vscode.window.showTextDocument(virtualUri, { preview: true, viewColumn: editor.viewColumn });
-        vscode.commands.executeCommand('setContext', 'beforeafter.isViewingBefore', true);
+            // 3. Update file on disk (This triggers the browser reload!)
+            const encoder = new TextEncoder();
+            await vscode.workspace.fs.writeFile(doc.uri, encoder.encode(headContent));
+
+            // 4. Update UI Context
+            vscode.commands.executeCommand('setContext', 'beforeafter.isViewingBefore', true);
+            vscode.window.setStatusBarMessage('Viewing "Before" (HEAD) - Disk Modified', 3000);
+
+        } catch (e: any) {
+            vscode.window.showErrorMessage(`BeforeAfter Error: ${e.message}`);
+        }
     });
 
     let showAfter = vscode.commands.registerCommand('beforeafter.showAfter', async () => {
         const editor = vscode.window.activeTextEditor;
-        if (!editor) return;
+        if (!editor || editor.document.uri.scheme !== 'file') return;
 
-        let originalUriString: string | undefined;
-        if (editor.document.uri.scheme === 'beforeafter-version') {
-            const query = new URLSearchParams(editor.document.uri.query);
-            originalUriString = query.get('original') || undefined;
-        }
+        const doc = editor.document;
+        const state = stateManager.getState(doc.uri.toString());
 
-        if (!originalUriString) {
-            // Fallback if context is lost or we are in a file but somehow triggered
+        if (!state) {
+            vscode.window.showErrorMessage('BeforeAfter: No "After" state saved.');
             vscode.commands.executeCommand('setContext', 'beforeafter.isViewingBefore', false);
             return;
         }
 
-        const originalUri = vscode.Uri.parse(originalUriString);
-        const state = stateManager.getState(originalUriString);
+        try {
+            // 1. Restore the original content to disk
+            const encoder = new TextEncoder();
+            await vscode.workspace.fs.writeFile(doc.uri, encoder.encode(state.content));
 
-        await vscode.window.showTextDocument(originalUri, { preview: true, viewColumn: editor.viewColumn });
-        
-        const newEditor = vscode.window.activeTextEditor;
-        if (newEditor && state) {
-            newEditor.selection = state.selection;
-            newEditor.revealRange(state.visibleRanges[0]);
+            // 2. Restore UI state (Cursor/Scroll)
+            editor.selection = state.selection;
+            editor.revealRange(state.visibleRanges[0]);
+
+            // 3. Clear state and context
+            stateManager.clearState(doc.uri.toString());
+            vscode.commands.executeCommand('setContext', 'beforeafter.isViewingBefore', false);
+            vscode.window.setStatusBarMessage('Restored "After" (Local Changes)', 3000);
+
+        } catch (e: any) {
+            vscode.window.showErrorMessage(`BeforeAfter Error: ${e.message}`);
         }
-
-        vscode.commands.executeCommand('setContext', 'beforeafter.isViewingBefore', false);
     });
 
     context.subscriptions.push(showBefore, showAfter);
-
-    // Listen for tab changes to update context
-    vscode.window.onDidChangeActiveTextEditor(editor => {
-        const isBefore = editor?.document.uri.scheme === 'beforeafter-version';
-        vscode.commands.executeCommand('setContext', 'beforeafter.isViewingBefore', isBefore);
-    }, null, context.subscriptions);
 }
 
 async function getRepoRoot(uri: vscode.Uri): Promise<string | undefined> {
@@ -84,38 +89,19 @@ async function getRepoRoot(uri: vscode.Uri): Promise<string | undefined> {
     }
 }
 
-class BeforeAfterProvider implements vscode.TextDocumentContentProvider {
-    async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
-        const query = new URLSearchParams(uri.query);
-        const relativePath = query.get('path');
-        const repoRoot = query.get('root');
-
-        if (!relativePath || !repoRoot) return 'Error: Incomplete URI (missing path or root)';
-
-        try {
-            // Using HEAD:path to get the last committed version
-            // We use normalized path for Git
-            const gitPath = relativePath.replace(/\\/g, '/');
-            const { stdout } = await execAsync(`git show HEAD:"${gitPath}"`, { cwd: repoRoot });
-            return stdout;
-        } catch (e: any) {
-            if (e.message.includes('exists on disk, but not in \'HEAD\'')) {
-                return 'Error: File is not tracked by Git (new file).';
-            }
-            return `Error fetching version from Git: ${e.message}`;
-        }
-    }
-}
-
 class StateManager {
-    private states = new Map<string, { selection: vscode.Selection, visibleRanges: readonly vscode.Range[] }>();
+    private states = new Map<string, { content: string, selection: vscode.Selection, visibleRanges: readonly vscode.Range[] }>();
 
-    saveState(uri: string, state: { selection: vscode.Selection, visibleRanges: readonly vscode.Range[] }) {
+    saveState(uri: string, state: { content: string, selection: vscode.Selection, visibleRanges: readonly vscode.Range[] }) {
         this.states.set(uri, state);
     }
 
     getState(uri: string) {
         return this.states.get(uri);
+    }
+
+    clearState(uri: string) {
+        this.states.delete(uri);
     }
 }
 

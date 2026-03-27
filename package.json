@@ -35,7 +35,7 @@
         {
           "command": "beforeafter.showAfter",
           "group": "navigation",
-          "when": "resourceScheme == 'beforeafter-version' || beforeafter.isViewingBefore"
+          "when": "resourceScheme == 'file' && beforeafter.isViewingBefore"
         }
       ]
     }
