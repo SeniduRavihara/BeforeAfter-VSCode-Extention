@@ -23,19 +23,39 @@
         "command": "beforeafter.showAfter",
         "title": "BeforeAfter: View After",
         "icon": "$(reply)"
+      },
+      {
+        "command": "beforeafter.showAllBefore",
+        "title": "BeforeAfter: View ALL Before",
+        "icon": "$(git-commit)"
+      },
+      {
+        "command": "beforeafter.showAllAfter",
+        "title": "BeforeAfter: View ALL After",
+        "icon": "$(git-compare)"
       }
     ],
     "menus": {
       "editor/title": [
         {
           "command": "beforeafter.showBefore",
-          "group": "navigation",
+          "group": "navigation@1",
           "when": "resourceScheme == 'file' && !beforeafter.isViewingBefore"
         },
         {
           "command": "beforeafter.showAfter",
-          "group": "navigation",
+          "group": "navigation@1",
           "when": "resourceScheme == 'file' && beforeafter.isViewingBefore"
+        },
+        {
+          "command": "beforeafter.showAllBefore",
+          "group": "navigation@2",
+          "when": "resourceScheme == 'file' && !beforeafter.isViewingAllBefore"
+        },
+        {
+          "command": "beforeafter.showAllAfter",
+          "group": "navigation@2",
+          "when": "resourceScheme == 'file' && beforeafter.isViewingAllBefore"
         }
       ]
     }
